@@ -2,17 +2,7 @@
 
 Reference implementation of **LFAN-Net: Label-Guided Frequency Alignment Network for UAV Tiny Object Detection**.
 
-This implementation follows the manuscript equations. The reported results come from separate training runs. Accuracy and throughput have yet to be reproduced with this release.
-
-At each selected level, RF-SEB and both LSSM stages use the same predicted object prior. Training mixes the predicted prior into box guidance with a quadratic ramp to 8% over 8,000 forward steps. Inference uses the predicted prior alone. RF-SEB combines amplitude modulation and boundary-guided phase correction. Each LSSM stage scans rows, columns and both diagonals in both directions, with one state per channel and direction and zero state at each boundary.
-
-The default loss weights are 0.10 for spectral supervision and 0.30 for task alignment. Prior and pixel gate weights are 0.50 and 0.30. For the coefficients left unspecified in the paper, this implementation uses 0.75 for edge emphasis, 1.5 for the separation penalty, and 0.30 and 0.45 for the patch gate and step losses.
-
-Use a fresh model for this architecture. Older serialized convolutional models use the legacy forward path when loaded directly. Their convolution weights cannot initialize recurrent transitions.
-
-## Overview
-
-LFAN-Net is designed for tiny object detection in remote sensing scenes. It introduces label-guided frequency alignment modules into a compact one-stage detection framework to improve tiny-object feature representation under dense layouts, scale variation, and complex background interference.
+LFAN-Net detects tiny objects in UAV imagery. It learns an object prior from bounding-box annotations and uses it to guide both frequency enhancement and spatial aggregation. At inference, the network predicts the prior from image features.
 
 ![Overview of LFAN-Net](assert/Figure2_Overview.png)
 
