@@ -1,5 +1,3 @@
-from typing import Optional, Tuple
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -111,7 +109,7 @@ def build_rfft_band_masks(h, w, cutoff, device, dtype):
     fy = torch.fft.fftfreq(h, device=device).view(h, 1)
     fx = torch.fft.rfftfreq(w, device=device).view(1, w // 2 + 1)
     radius = torch.sqrt(fy.square() + fx.square())
-    high = (radius >= cutoff).to(dtype=dtype).view(1, 1, h, w // 2 + 1)
+    high = (radius >= cutoff * radius.amax().clamp_min(1e-8)).to(dtype=dtype).view(1, 1, h, w // 2 + 1)
     low = 1.0 - high
     return high, low
 
@@ -171,10 +169,6 @@ class RFSEB(nn.Module):
         self.high_gain = nn.Parameter(torch.tensor(0.5))
         self.low_gain = nn.Parameter(torch.tensor(0.5))
         self.phase_gain = nn.Parameter(torch.tensor(0.25))
-        self.spatial_res_gain = nn.Parameter(torch.tensor(0.25))
-        self.spatial_obj_gain = nn.Parameter(torch.tensor(0.35))
-        self.spatial_edge_gain = nn.Parameter(torch.tensor(0.45))
-        self.spatial_bg_gain = nn.Parameter(torch.tensor(0.25))
         self.reduce = Conv(channels, self.freq_channels, 1, 1, act=False)
         self.amp_fuse = nn.Sequential(
             nn.Conv2d(self.freq_channels * 2, self.freq_channels, kernel_size=1, stride=1, padding=0, bias=False),
@@ -184,7 +178,6 @@ class RFSEB(nn.Module):
             nn.Conv2d(self.freq_channels * 2, self.freq_channels, kernel_size=1, stride=1, padding=0, bias=False),
             nn.BatchNorm2d(self.freq_channels),
         )
-        self.spatial_highpass = FixedHighPass()
         self.reproj = Conv(self.freq_channels, channels, 1, 1, act=False)
 
     def forward(self, x, prior, return_cache=False):
@@ -198,10 +191,6 @@ class RFSEB(nn.Module):
         obj_f = resize_prior(obj, amp.shape[-2:], mode="bilinear").to(dtype=amp.dtype)
         edge_f = resize_prior(edge, amp.shape[-2:], mode="bilinear").to(dtype=amp.dtype)
         bg_f = resize_prior(bg, amp.shape[-2:], mode="bilinear").to(dtype=amp.dtype)
-        obj_s = resize_prior(obj, freq_x.shape[-2:], mode="bilinear", preserve_small=True).to(dtype=freq_x.dtype)
-        edge_s = resize_prior(edge, freq_x.shape[-2:], mode="bilinear", preserve_small=True).to(dtype=freq_x.dtype)
-        bg_s = resize_prior(bg, freq_x.shape[-2:], mode="bilinear", preserve_small=True).to(dtype=freq_x.dtype)
-
         amp_high = amp * high_mask
         amp_low = amp * low_mask
         alpha = torch.sigmoid(self.high_gain)
@@ -218,18 +207,20 @@ class RFSEB(nn.Module):
 
         spec_en = torch.polar(amp_en.clamp_min(1e-6), phase_en)
         feat_en = torch.fft.irfft2(spec_en, s=freq_x.shape[-2:], dim=(-2, -1), norm="ortho").to(dtype=x.dtype)
-        spatial_hf = torch.tanh(self.spatial_highpass(freq_x))
-        spatial_gate = 1.0
-        spatial_gate = spatial_gate + torch.sigmoid(self.spatial_obj_gain) * obj_s
-        spatial_gate = spatial_gate + torch.sigmoid(self.spatial_edge_gain) * edge_s
-        spatial_gate = spatial_gate - torch.sigmoid(self.spatial_bg_gain) * bg_s
-        spatial_gate = spatial_gate.clamp(0.0, 2.0)
-        spatial_residual = (
+        # Compatibility for full-object checkpoints predating the spectral-only block.
+        if hasattr(self, "spatial_highpass"):
+            spatial_hf = torch.tanh(self.spatial_highpass(freq_x))
+            spatial_gate = 1.0
+            spatial_gate = spatial_gate + torch.sigmoid(self.spatial_obj_gain) * obj
+            spatial_gate = spatial_gate + torch.sigmoid(self.spatial_edge_gain) * edge
+            spatial_gate = spatial_gate - torch.sigmoid(self.spatial_bg_gain) * bg
+            spatial_gate = spatial_gate.clamp(0.0, 2.0)
+            spatial_residual = (
                 torch.sigmoid(self.spatial_res_gain).to(dtype=feat_en.dtype)
                 * spatial_hf.to(dtype=feat_en.dtype)
                 * spatial_gate.to(dtype=feat_en.dtype)
-        )
-        feat_en = feat_en + spatial_residual
+            )
+            feat_en = feat_en + spatial_residual
         out = x + self.reproj(feat_en)
         if not return_cache:
             return out
@@ -237,9 +228,8 @@ class RFSEB(nn.Module):
         return out, {
             "freq_raw": freq_x,
             "freq_enhanced": feat_en,
-            "spatial_hf": spatial_hf,
-            "spatial_gate": spatial_gate,
-            "spatial_residual": spatial_residual,
+            "phase_raw": phase,
+            "phase_enhanced": phase_en,
             "obj_mask": obj,
             "edge_mask": edge,
             "bg_mask": bg,
@@ -262,8 +252,48 @@ class DirectionalDWConv(nn.Module):
         return F.conv2d(x, weight, self.bias, stride=1, padding=1, groups=x.shape[1])
 
 
+def _shift(x, dy, dx):
+    """Read the previous site along a ray, with zero initial state at each border."""
+    return F.pad(x, (dx, -dx, dy, -dy))
+
+
+def _affine_scan(decay, drive, dy, dx):
+    """Compose adjacent affine transitions by doubling the covered distance."""
+    height, width = drive.shape[-2:]
+    length = min(height, width) if dy and dx else (height if dy else width)
+    stride = 1
+    state = drive
+    while stride < length:
+        offset = (dy * stride, dx * stride)
+        state = state + decay * _shift(state, *offset)
+        stride *= 2
+        if stride < length:
+            decay = decay * _shift(decay, *offset)
+    return state
+
+
+class _RayScan(torch.autograd.Function):
+    """Store only the decay and final state map for the reverse recurrence."""
+
+    @staticmethod
+    def forward(ctx, decay, drive, dy, dx):
+        state = _affine_scan(decay, drive, dy, dx)
+        ctx.save_for_backward(decay, state)
+        ctx.direction = (dy, dx)
+        return state
+
+    @staticmethod
+    def backward(ctx, grad):
+        decay, state = ctx.saved_tensors
+        dy, dx = ctx.direction
+        adjoint = _affine_scan(_shift(decay, -dy, -dx), grad, -dy, -dx)
+        return adjoint * _shift(state, dy, dx), adjoint, None, None
+
+
 class EightDirectionSS2D(nn.Module):
-    """CUDA-friendly 8-direction aggregation core."""
+    """Diagonal state-space recurrence on horizontal, vertical and diagonal rays."""
+
+    directions = ((0, 1), (0, -1), (1, 0), (-1, 0), (1, 1), (-1, -1), (1, -1), (-1, 1))
 
     def __init__(self, channels):
         super().__init__()
@@ -272,17 +302,25 @@ class EightDirectionSS2D(nn.Module):
         self.gate_proj = nn.Conv2d(channels, 1, kernel_size=1, stride=1, padding=0)
         self.out_proj = Conv(channels * 8, channels, 1, 1, act=False)
         self.gate_mix = nn.Parameter(torch.tensor(0.25))
-        masks = [
-            torch.tensor([[0.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 0.0, 0.0]]),
-            torch.tensor([[0.0, 0.0, 0.0], [0.0, 1.0, 1.0], [0.0, 0.0, 0.0]]),
-            torch.tensor([[0.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]]),
-            torch.tensor([[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0]]),
-            torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]]),
-            torch.tensor([[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]),
-            torch.tensor([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]]),
-            torch.tensor([[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]]),
-        ]
-        self.branches = nn.ModuleList([DirectionalDWConv(channels, mask) for mask in masks])
+        # One stable scalar state per channel and direction. A = -exp(log_rate).
+        shape = (len(self.directions), channels, 1, 1)
+        self.log_rate = nn.Parameter(torch.zeros(shape))
+        self.B = nn.Parameter(torch.ones(shape))
+        self.C = nn.Parameter(torch.ones(shape))
+        self.D = nn.Parameter(torch.ones(shape))
+
+    def _scan(self, value, delta):
+        # FP32 protects long products under mixed precision.
+        x = value.float()
+        step = delta.float()
+        rates = self.log_rate.float().exp()
+        outputs = []
+        for i, (dy, dx) in enumerate(self.directions):
+            decay = torch.exp(-step * rates[i])
+            drive = step * self.B[i].float() * x
+            state = _RayScan.apply(decay, drive, dy, dx)
+            outputs.append((self.C[i].float() * state + self.D[i].float() * x).to(value.dtype))
+        return outputs
 
     def forward(self, x, modulation=None, return_cache=False):
         value = self.value_proj(x)
@@ -294,8 +332,11 @@ class EightDirectionSS2D(nn.Module):
         else:
             gate_scale = 1.0 + torch.sigmoid(self.gate_mix) * (modulation - 1.0)
             gate = (gate_orig * gate_scale).clamp(0.0, 1.0)
-        directions = [branch(value) for branch in self.branches]
-        context = self.out_proj(torch.cat(directions, dim=1)) * gate * delta
+        if hasattr(self, "branches"):  # Legacy full-object checkpoints.
+            directions = [branch(value) for branch in self.branches]
+            context = self.out_proj(torch.cat(directions, dim=1)) * gate * delta
+        else:
+            context = self.out_proj(torch.cat(self._scan(value, delta), dim=1)) * gate
         if not return_cache:
             return context
         return context, {
@@ -442,10 +483,10 @@ class FANBlock(nn.Module):
         prior_logits = self.prior_predictor(x)
         pred_prior = torch.sigmoid(prior_logits)
         supervision_prior = pred_prior.detach()
-        if prior is not None:
+        if self.training and prior is not None:
             gt_prior = resize_prior(prior, x.shape[-2:], preserve_small=True).to(dtype=x.dtype)
-            mix = float(max(min(guide_mix, 1.0), 0.0)) if self.training else 0.0
-            guide = (1.0 - mix) * gt_prior + mix * pred_prior if self.training else gt_prior
+            mix = float(max(min(guide_mix, 1.0), 0.0))
+            guide = (1.0 - mix) * gt_prior + mix * pred_prior
             supervision_prior = gt_prior
         else:
             guide = pred_prior
@@ -460,7 +501,10 @@ class FANBlock(nn.Module):
             x = self.box_scan(x, guide, return_cache=False)
             return self.out(x)
 
-        obj_mask, edge_mask, bg_mask = split_prior_masks(supervision_prior, self.box_scan.edge_kernel)
+        obj_mask, edge_mask, bg_mask = split_guidance_masks(supervision_prior, self.box_scan.edge_kernel)
+        # Patch targets come from annotations, independently of the mixed forward guide.
+        for name, mask in (("obj", obj_mask), ("edge", edge_mask), ("bg", bg_mask)):
+            patch_cache[f"patch_{name}_mask"], _ = self.patch_scan._patchify(mask)
         out = self.out(x)
         cache = {
             **freq_cache,

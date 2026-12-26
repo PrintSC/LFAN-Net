@@ -1,8 +1,14 @@
 # LFAN-Net
 
-Official minimal training code for **LFAN-Net: Label-Guided Frequency Alignment Network for Tiny Object Detection in Remote Sensing**.
+Reference implementation of **LFAN-Net: Label-Guided Frequency Alignment Network for UAV Tiny Object Detection**.
 
-This repository contains the cleaned training implementation of LFAN-Net. It keeps only the source code and configuration files required for training. Pretrained weights, datasets, experiment logs, and paper drafting files are not included.
+This implementation follows the manuscript equations. The reported results come from separate training runs. Accuracy and throughput have yet to be reproduced with this release.
+
+At each selected level, RF-SEB and both LSSM stages use the same predicted object prior. Training mixes the predicted prior into box guidance with a quadratic ramp to 8% over 8,000 forward steps. Inference uses the predicted prior alone. RF-SEB combines amplitude modulation and boundary-guided phase correction. Each LSSM stage scans rows, columns and both diagonals in both directions, with one state per channel and direction and zero state at each boundary.
+
+The default loss weights are 0.10 for spectral supervision and 0.30 for task alignment. Prior and pixel gate weights are 0.50 and 0.30. For the coefficients left unspecified in the paper, this implementation uses 0.75 for edge emphasis, 1.5 for the separation penalty, and 0.30 and 0.45 for the patch gate and step losses.
+
+Use a fresh model for this architecture. Older serialized convolutional models use the legacy forward path when loaded directly. Their convolution weights cannot initialize recurrent transitions.
 
 ## Overview
 
@@ -96,21 +102,21 @@ dataset_root/
 
 ## Training
 
-Train LFAN-Net from a model configuration file:
+For the M-scale model, use a dataset YAML with class IDs matching your converted labels. Set the device, resolution and batch size for your hardware. The default schedule is 400 epochs with cosine decay and SGD momentum 0.937.
 
 ```bash
-python train.py --model cfg/models/FAN-Net/lfan_n.yaml --data cfg/datasets/VisDrone.yaml --pretrained false
+python train.py --model cfg/models/FAN-Net/lfan_m.yaml --data cfg/datasets/VisDrone.yaml --pretrained false
 ```
 
 Examples for the three datasets:
 
 ```bash
 python train.py --model cfg/models/FAN-Net/lfan_n.yaml --data cfg/datasets/AI-TOD.yaml --pretrained false
-python train.py --model cfg/models/FAN-Net/lfan_n.yaml --data cfg/datasets/VisDrone.yaml --pretrained false
+python train.py --model cfg/models/FAN-Net/lfan_m.yaml --data cfg/datasets/VisDrone.yaml --pretrained false
 python train.py --model cfg/models/FAN-Net/lfan_n.yaml --data cfg/datasets/UAVDT.yaml --pretrained false
 ```
 
-Available model configuration:
+The loader resolves the following scale names using the shared fan_net.yaml and fan_net_fast.yaml templates.
 
 ```text
 lfan_n.yaml

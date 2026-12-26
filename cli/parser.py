@@ -58,7 +58,7 @@ def parse_args():
         default='cfg/datasets/VisDrone.yaml',
         help='path to dataset yaml, e.g. cfg/datasets/VisDrone.yaml',
     )
-    parser.add_argument('--epochs', type=int, default=3, help='number of epochs to train for')
+    parser.add_argument('--epochs', type=int, default=400, help='number of epochs to train for')
     parser.add_argument('--time', type=float, default=None,
                         help='number of hours to train for, overrides epochs if supplied')
     parser.add_argument('--patience', type=int, default=100,
@@ -96,7 +96,7 @@ def parse_args():
                         help='train multi-class data as single-class')
     parser.add_argument('--rect', action='store_true', default=False,
                         help='rectangular training if mode=train or rectangular validation if mode=val')
-    parser.add_argument('--cos_lr', action='store_true', default=False, help='use cosine learning rate scheduler')
+    add_bool_argument(parser, '--cos_lr', True, 'use cosine learning rate scheduler')
     parser.add_argument('--close_mosaic', type=int, default=10,
                         help='disable mosaic augmentation for final epochs (0 to disable)')
     parser.add_argument('--resume', action='store_true', default=False, help='resume training from last checkpoint')
@@ -188,7 +188,7 @@ def parse_args():
     # Hyperparameters
     parser.add_argument('--lr0', type=float, default=0.01, help='initial learning rate (i.e. SGD=1E-2, Adam=1E-3)')
     parser.add_argument('--lrf', type=float, default=0.01, help='final learning rate (lr0 * lrf)')
-    parser.add_argument('--momentum', type=float, default=0.9, help='SGD momentum/Adam beta1')
+    parser.add_argument('--momentum', type=float, default=0.937, help='SGD momentum/Adam beta1')
     parser.add_argument('--weight_decay', type=float, default=0.0005, help='optimizer weight decay 5e-4')
     parser.add_argument('--warmup_epochs', type=float, default=3.0, help='warmup epochs (fractions ok)')
     parser.add_argument('--warmup_momentum', type=float, default=0.8, help='warmup initial momentum')
@@ -197,14 +197,14 @@ def parse_args():
     parser.add_argument('--cls', type=float, default=0.5, help='cls loss gain (scale with pixels)')
     parser.add_argument('--dfl', type=float, default=1.5, help='dfl loss gain')
     parser.add_argument('--fan_freq', type=float, default=0.1, help='FAN frequency-consistency loss gain')
-    parser.add_argument('--fan_task', type=float, default=0.15, help='FAN prior/gate alignment loss gain')
+    parser.add_argument('--fan_task', type=float, default=0.3, help='FAN prior/gate alignment loss gain')
     parser.add_argument('--fan_sem', type=float, default=0.0,
                         help='FAN box-guided semantic discrimination loss gain')
     parser.add_argument('--fan_hf', type=float, default=1.0, help='FAN foreground high-frequency enhancement weight')
     parser.add_argument('--fan_lf', type=float, default=1.0, help='FAN background low-frequency suppression weight')
     parser.add_argument('--fan_phase', type=float, default=1.0, help='FAN boundary phase preservation weight')
-    parser.add_argument('--fan_prior', type=float, default=1.0, help='FAN prior alignment weight')
-    parser.add_argument('--fan_gate', type=float, default=1.0, help='FAN scan gate alignment weight')
+    parser.add_argument('--fan_prior', type=float, default=0.5, help='FAN prior alignment weight')
+    parser.add_argument('--fan_gate', type=float, default=0.3, help='FAN scan gate alignment weight')
     parser.add_argument('--fan_hf_margin', type=float, default=0.05, help='FAN foreground high-frequency margin')
     parser.add_argument('--fan_lf_margin', type=float, default=0.02,
                         help='FAN background low-frequency reduction margin')
@@ -217,15 +217,15 @@ def parse_args():
                         help='max predicted-prior mixing ratio during FAN guide warmup')
     parser.add_argument('--fan_guide_warmup', type=int, default=8000,
                         help='iterations used to ramp FAN guide from GT prior toward predicted prior')
-    parser.add_argument('--fan_loss_size', type=int, default=48,
+    parser.add_argument('--fan_loss_size', type=int, default=0,
                         help='max spatial size used by FAN auxiliary losses, 0 disables compression')
-    parser.add_argument('--fan_cls_balance', type=float, default=0.25,
+    parser.add_argument('--fan_cls_balance', type=float, default=0.0,
                         help='boost positive cls supervision for rare classes within a batch')
     parser.add_argument('--fan_cls_balance_pow', type=float, default=0.5,
                         help='inverse-frequency exponent used by FAN class balancing')
     parser.add_argument('--fan_cls_balance_cap', type=float, default=4.0,
                         help='max per-class boost used by FAN class balancing')
-    parser.add_argument('--fan_small_box', type=float, default=0.2,
+    parser.add_argument('--fan_small_box', type=float, default=0.0,
                         help='extra loss weight applied to tiny positive boxes')
     parser.add_argument('--fan_small_area_ref', type=float, default=0.005,
                         help='normalized area threshold below which FAN boosts tiny boxes')
@@ -249,7 +249,7 @@ def parse_args():
                         help='margin used by FAN direct score calibration between object and background responses')
     parser.add_argument('--fan_det_warmup', type=int, default=4000,
                         help='iterations used to ramp FAN direct score calibration')
-    parser.add_argument('--fan_rare_sampling', type=float, default=0.2,
+    parser.add_argument('--fan_rare_sampling', type=float, default=0.0,
                         help='image-level rare-class resampling strength for FAN training')
     parser.add_argument('--fan_rare_pow', type=float, default=0.5,
                         help='inverse-frequency exponent used by FAN rare-class resampling')

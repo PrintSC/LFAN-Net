@@ -9,10 +9,10 @@ mode: train # (str) YOLO mode, i.e. train, val, predict, export, track, benchmar
 # Train settings -------------------------------------------------------------------------------------------------------
 model: # (str, optional) path to model file, i.e. yolov8n.pt, yolov8n.yaml
 data: # (str, optional) path to data file, i.e. coco8.yaml
-epochs: 100 # (int) number of epochs to train for
+epochs: 400 # (int) number of epochs to train for
 time: # (float, optional) number of hours to train for, overrides epochs if supplied
 patience: 100 # (int) epochs to wait for no observable improvement for early stopping of training
-batch: 16 # (int) number of images per batch (-1 for AutoBatch)
+batch: 32 # (int) number of images per batch (-1 for AutoBatch)
 imgsz: 640 # (int | list) input images size as int for train and val modes, or list[h,w] for predict and export modes
 save: True # (bool) save train checkpoints and predict results
 save_period: -1 # (int) Save checkpoint every x epochs (disabled if < 1)
@@ -29,7 +29,7 @@ seed: 0 # (int) random seed for reproducibility
 deterministic: False # (bool) whether to enable deterministic mode
 single_cls: False # (bool) train multi-class data as single-class
 rect: False # (bool) rectangular training if mode='train' or rectangular validation if mode='val'
-cos_lr: False # (bool) use cosine learning rate scheduler
+cos_lr: True # (bool) use cosine learning rate scheduler
 close_mosaic: 10 # (int) disable mosaic augmentation for final epochs (0 to disable)
 resume: False # (bool) resume training from last checkpoint
 amp: True # (bool) Automatic Mixed Precision (AMP) training, choices=[True, False], True runs AMP check
@@ -90,7 +90,7 @@ nms: False # (bool) CoreML: add NMS
 # Hyperparameters ------------------------------------------------------------------------------------------------------
 lr0: 0.01 # (float) initial learning rate (i.e. SGD=1E-2, Adam=1E-3)
 lrf: 0.01 # (float) final learning rate (lr0 * lrf)
-momentum: 0.9 # (float) SGD momentum/Adam beta1
+momentum: 0.937 # (float) SGD momentum/Adam beta1
 weight_decay: 0.0005 # (float) optimizer weight decay 5e-4
 warmup_epochs: 3.0 # (float) warmup epochs (fractions ok)
 warmup_momentum: 0.8 # (float) warmup initial momentum
@@ -99,13 +99,13 @@ box: 7.5 # (float) box loss gain
 cls: 0.5 # (float) cls loss gain (scale with pixels)
 dfl: 1.5 # (float) dfl loss gain
 fan_freq: 0.1 # (float) FAN frequency-consistency loss gain
-fan_task: 0.15 # (float) FAN prior/gate alignment loss gain
+fan_task: 0.3 # (float) FAN prior/gate alignment loss gain
 fan_sem: 0.0 # (float) FAN box-guided semantic discrimination loss gain
 fan_hf: 1.0 # (float) FAN foreground high-frequency enhancement weight
 fan_lf: 1.0 # (float) FAN background low-frequency suppression weight
 fan_phase: 1.0 # (float) FAN boundary phase preservation weight
-fan_prior: 1.0 # (float) FAN prior alignment weight
-fan_gate: 1.0 # (float) FAN scan gate alignment weight
+fan_prior: 0.5 # (float) FAN prior alignment weight
+fan_gate: 0.3 # (float) FAN scan gate alignment weight
 fan_hf_margin: 0.05 # (float) FAN foreground high-frequency margin
 fan_lf_margin: 0.02 # (float) FAN background low-frequency reduction margin
 fan_obj_bg_margin: 0.05 # (float) FAN object-background contrast margin
@@ -113,11 +113,11 @@ fan_sem_margin: 0.05 # (float) FAN object-background semantic separation margin
 fan_sem_logit: 4.0 # (float) FAN semantic contrast logit scale
 fan_pred_mix: 0.08 # (float) max predicted-prior mixing ratio used during FAN guide warmup
 fan_guide_warmup: 8000 # (int) iterations used to ramp FAN guide from GT prior toward predicted prior
-fan_loss_size: 48 # (int) max spatial size used by FAN auxiliary losses, 0 disables compression
-fan_cls_balance: 0.25 # (float) boost positive cls supervision for rare classes within a batch
+fan_loss_size: 0 # (int) max spatial size used by FAN auxiliary losses, 0 disables compression
+fan_cls_balance: 0.0 # (float) boost positive cls supervision for rare classes within a batch
 fan_cls_balance_pow: 0.5 # (float) inverse-frequency exponent used by FAN class balancing
 fan_cls_balance_cap: 4.0 # (float) max per-class boost used by FAN class balancing
-fan_small_box: 0.2 # (float) extra loss weight applied to tiny positive boxes
+fan_small_box: 0.0 # (float) extra loss weight applied to tiny positive boxes
 fan_small_area_ref: 0.005 # (float) normalized area threshold below which FAN boosts tiny boxes
 fan_small_box_max: 2.0 # (float) max scale factor used by FAN tiny-box weighting
 fan_bg_suppress: 0.0 # (float) extra box-guided hard-negative suppression weight for clear background anchors
@@ -129,7 +129,7 @@ fan_bg_rare_pow: 0.5 # (float) frequency exponent that biases box-guided backgro
 fan_det: 0.0 # (float) direct GT-box calibration weight applied on dense detection score maps
 fan_det_margin: 0.05 # (float) margin used by FAN direct score calibration between object and background responses
 fan_det_warmup: 4000 # (int) iterations used to ramp FAN direct score calibration
-fan_rare_sampling: 0.2 # (float) image-level rare-class resampling strength for FAN training
+fan_rare_sampling: 0.0 # (float) image-level rare-class resampling strength for FAN training
 fan_rare_pow: 0.5 # (float) inverse-frequency exponent used by FAN rare-class resampling
 fan_rare_cap: 2.5 # (float) max class boost used by FAN rare-class resampling
 fan_rare_decay_start: -1 # (int) epoch index at which FAN rare-class resampling starts to decay toward 0; -1 keeps legacy schedule

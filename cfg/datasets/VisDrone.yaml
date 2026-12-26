@@ -1,0 +1,5 @@
+# Set the dataset root and match the class order to the converted labels.
+path: VisDrone
+train: images/train
+val: images/val
+names: [pedestrian, people, bicycle, car, van, truck, tricycle, awning-tricycle, bus, motor]

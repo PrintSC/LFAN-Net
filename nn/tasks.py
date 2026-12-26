@@ -72,7 +72,7 @@ from nn.modules import (
     v10Detect, Pzconv, FCM_3, FCM_2, FCM_1, FCM, Down, SCAM, FFM_Concat2, FFM_Concat3, C3, SPPF, FEM, CIM,
     LargeKernelBlock
 )
-from utils import DEFAULT_CFG_DICT, DEFAULT_CFG_KEYS, LOGGER, YAML, colorstr, emojis
+from utils import DEFAULT_CFG_DICT, DEFAULT_CFG_KEYS, IterableSimpleNamespace, LOGGER, YAML, colorstr, emojis
 from utils.checks import check_requirements, check_suffix, check_yaml
 from utils.loss import (
     E2EDetectLoss,
@@ -575,6 +575,8 @@ class DetectionModel(BaseModel):
     def init_criterion(self):
         """Initialize the loss criterion for the DetectionModel."""
         if getattr(self, "is_fan", False):
+            if isinstance(self.args, dict):
+                self.args = IterableSimpleNamespace(**{**DEFAULT_CFG_DICT, **self.args})
             return FANDetectionLoss(self)
         return E2EDetectLoss(self) if getattr(self, "end2end", False) else v8DetectionLoss(self)
 
@@ -1846,6 +1848,10 @@ def yaml_model_load(path):
         path = path.with_name(new_stem + path.suffix)
 
     unified_path = re.sub(r"(\d+)([nslmx])(.+)?$", r"\1\3", str(path))  # i.e. model8x.yaml -> model8.yaml
+    # Resolve virtual scale names against the shared architecture YAML.
+    alias = re.fullmatch(r"lfan_[nslmx](_fast)?", path.stem)
+    if alias and not path.is_file():
+        unified_path = str(path.with_name("fan_net" + (alias.group(1) or "") + ".yaml"))
     yaml_file = check_yaml(unified_path, hard=False) or check_yaml(path)
     d = YAML.load(yaml_file)  # model dict
     d["scale"] = guess_model_scale(path)

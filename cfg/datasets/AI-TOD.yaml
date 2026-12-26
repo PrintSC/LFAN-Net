@@ -1,0 +1,5 @@
+# Set the dataset root and match the class order to the converted labels.
+path: AI-TOD
+train: images/train
+val: images/val
+names: [airplane, bridge, storage-tank, ship, swimming-pool, vehicle, person, wind-mill]

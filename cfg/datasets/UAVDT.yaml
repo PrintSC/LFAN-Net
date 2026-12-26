@@ -1,0 +1,5 @@
+# Set the dataset root and match the class order to the converted labels.
+path: UAVDT
+train: images/train
+val: images/val
+names: [car, truck, bus]

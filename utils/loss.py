@@ -9,7 +9,6 @@ import torch.nn.functional as F
 from nn.modules.fan import (
     build_box_prior,
     build_rfft_band_masks,
-    make_edge_mask,
     masked_rfft,
     resize_prior,
     split_guidance_masks,
@@ -531,21 +530,20 @@ class FANDetectionLoss(v8DetectionLoss):
 
     def __init__(self, model):
         super().__init__(model)
-        self.prior_bce = nn.BCEWithLogitsLoss()
         self.lambda_freq = float(getattr(model.args, "fan_freq", 0.1))
-        self.lambda_task = float(getattr(model.args, "fan_task", 0.15))
+        self.lambda_task = float(getattr(model.args, "fan_task", 0.3))
         self.lambda_sem = float(getattr(model.args, "fan_sem", 0.0))
         self.w_hf = float(getattr(model.args, "fan_hf", 1.0))
         self.w_lf = float(getattr(model.args, "fan_lf", 1.0))
         self.w_phase = float(getattr(model.args, "fan_phase", 1.0))
-        self.w_prior = float(getattr(model.args, "fan_prior", 1.0))
-        self.w_gate = float(getattr(model.args, "fan_gate", 1.0))
+        self.w_prior = float(getattr(model.args, "fan_prior", 0.5))
+        self.w_gate = float(getattr(model.args, "fan_gate", 0.3))
         self.hf_margin = float(getattr(model.args, "fan_hf_margin", 0.05))
         self.lf_margin = float(getattr(model.args, "fan_lf_margin", 0.02))
         self.obj_bg_margin = float(getattr(model.args, "fan_obj_bg_margin", 0.05))
         self.sem_margin = float(getattr(model.args, "fan_sem_margin", 0.05))
         self.sem_logit = float(getattr(model.args, "fan_sem_logit", 4.0))
-        self.loss_size = max(int(getattr(model.args, "fan_loss_size", 48)), 0)
+        self.loss_size = max(int(getattr(model.args, "fan_loss_size", 0)), 0)
         self.aux_steps = 0
         self.aux_warmup_steps = 1000
 
@@ -582,154 +580,53 @@ class FANDetectionLoss(v8DetectionLoss):
         denom = mask.sum(dim=(2, 3), keepdim=True).clamp_min(1e-6)
         return (feat * mask).sum(dim=(2, 3), keepdim=True) / denom
 
-    def _map_guidance_loss(self, score_map, obj, edge, bg, target=None):
-        """Force a probability-like map to activate inside boxes and suppress background."""
-        if score_map is None:
-            return torch.zeros((), device=self.device)
-
-        score_map = score_map.clamp(0.0, 1.0)
-        obj = resize_prior(obj, score_map.shape[-2:], mode="bilinear", preserve_small=True).to(dtype=score_map.dtype)
-        edge = resize_prior(edge, score_map.shape[-2:], mode="bilinear", preserve_small=True).to(dtype=score_map.dtype)
-        bg = resize_prior(bg, score_map.shape[-2:], mode="bilinear", preserve_small=True).to(dtype=score_map.dtype)
-        if target is None:
-            target = (obj + 0.5 * edge).clamp(0.0, 1.0)
-        else:
-            target = resize_prior(target, score_map.shape[-2:], mode="bilinear", preserve_small=True).to(dtype=score_map.dtype)
-
-        weights = (1.0 + 2.0 * obj + edge).to(dtype=score_map.dtype)
-        with autocast(enabled=False):
-            bce = F.binary_cross_entropy(
-                score_map.float().clamp(1e-4, 1.0 - 1e-4), target.float(), reduction="none"
-            )
-        bce = (bce.to(dtype=score_map.dtype) * weights).sum() / weights.sum().clamp_min(1e-6)
-
-        obj_score = self._masked_mean(score_map, obj)
-        edge_score = self._masked_mean(score_map, edge)
-        bg_score = self._masked_mean(score_map, bg)
-        loss = ((1.0 - score_map) * obj).mean()
-        loss = loss + 0.75 * ((1.0 - score_map) * edge).mean()
-        loss = loss + (score_map * bg).mean()
-        loss = loss + 0.5 * bce
-        loss = loss + 1.5 * F.relu(self.obj_bg_margin - obj_score + bg_score)
-        loss = loss + 1.0 * F.relu(0.5 * self.obj_bg_margin - edge_score + bg_score)
-        return loss
+    def _map_guidance_loss(self, score, masks):
+        """Object/edge support, background suppression and the separation margin."""
+        obj, edge, bg = masks
+        score = score.float()
+        obj_score = self._masked_mean(score, obj)
+        bg_score = self._masked_mean(score, bg)
+        support = ((1 - score) * (obj + 0.75 * edge)).mean()
+        suppression = (score * bg).mean()
+        margin = F.relu(self.obj_bg_margin - obj_score + bg_score)
+        return support + suppression + 1.5 * margin
 
     def _freq_loss(self, block):
         if self.lambda_freq <= 0:
             return torch.zeros((), device=self.device)
-
         raw = self._compress_map(block["freq_raw"], mode="mix")
         enhanced = self._compress_map(block["freq_enhanced"], mode="mix")
-        obj = resize_prior(block["obj_mask"], raw.shape[-2:], mode="bilinear", preserve_small=True).to(dtype=raw.dtype)
-        edge = resize_prior(block["edge_mask"], raw.shape[-2:], mode="bilinear", preserve_small=True).to(dtype=raw.dtype)
-        bg = resize_prior(block["bg_mask"], raw.shape[-2:], mode="bilinear", preserve_small=True).to(dtype=raw.dtype)
-        cutoff = float(block.get("cutoff", 0.25))
+        obj, bg = (resize_prior(block[key], raw.shape[-2:], preserve_small=True)
+                   for key in ("obj_mask", "bg_mask"))
+        high, low = build_rfft_band_masks(*raw.shape[-2:], block["cutoff"], raw.device, torch.float32)
 
-        loss = torch.zeros((), device=raw.device)
-        if self.w_hf > 0 or self.w_lf > 0:
-            high_mask, low_mask = build_rfft_band_masks(raw.shape[-2], raw.shape[-1], cutoff, raw.device, raw.dtype)
-            amp_raw_obj, _ = masked_rfft(raw, obj)
-            amp_en_obj, _ = masked_rfft(enhanced, obj)
-            amp_raw_edge, _ = masked_rfft(raw, edge)
-            amp_en_edge, _ = masked_rfft(enhanced, edge)
-            amp_raw_bg, _ = masked_rfft(raw, bg)
-            amp_en_bg, _ = masked_rfft(enhanced, bg)
+        def band_mean(feat, mask, band):
+            amplitude, _ = masked_rfft(feat, mask)
+            return (amplitude * band).sum() / (band.sum().clamp_min(1) * feat.shape[0] * feat.shape[1])
 
-        if self.w_hf > 0:
-            obj_hf_raw = (amp_raw_obj * high_mask).mean()
-            obj_hf_en = (amp_en_obj * high_mask).mean()
-            edge_hf_raw = (amp_raw_edge * high_mask).mean()
-            edge_hf_en = (amp_en_edge * high_mask).mean()
-            bg_hf_en = (amp_en_bg * high_mask).mean()
-            l_hf_gain = F.relu(obj_hf_raw + self.hf_margin - obj_hf_en)
-            l_hf_contrast = F.relu(self.obj_bg_margin - obj_hf_en + bg_hf_en)
-            l_edge_gain = F.relu(edge_hf_raw + 0.5 * self.hf_margin - edge_hf_en)
-            l_edge_contrast = F.relu(0.5 * self.obj_bg_margin - edge_hf_en + bg_hf_en)
-            loss = loss + self.w_hf * (l_hf_gain + 0.5 * l_hf_contrast + 0.75 * l_edge_gain + 0.5 * l_edge_contrast)
-
-        if self.w_lf > 0:
-            bg_lf_raw = (amp_raw_bg * low_mask).mean()
-            bg_lf_en = (amp_en_bg * low_mask).mean()
-            l_lf = F.relu(bg_lf_en - bg_lf_raw + self.lf_margin)
-            loss = loss + self.w_lf * l_lf
-
-        if self.w_phase > 0:
-            _, phase_raw_edge = masked_rfft(raw, edge)
-            _, phase_en_edge = masked_rfft(enhanced, edge)
-            loss = loss + self.w_phase * wrapped_phase_l1(phase_en_edge, phase_raw_edge)
-
-        spatial_residual = self._compress_map(block.get("spatial_residual"), mode="mix")
-        if spatial_residual is not None and self.w_hf > 0:
-            spatial_residual = spatial_residual.abs()
-            obj_s = resize_prior(obj, spatial_residual.shape[-2:], mode="bilinear", preserve_small=True).to(
-                dtype=spatial_residual.dtype
-            )
-            edge_s = resize_prior(edge, spatial_residual.shape[-2:], mode="bilinear", preserve_small=True).to(
-                dtype=spatial_residual.dtype
-            )
-            bg_s = resize_prior(bg, spatial_residual.shape[-2:], mode="bilinear", preserve_small=True).to(
-                dtype=spatial_residual.dtype
-            )
-            obj_energy = self._masked_mean(spatial_residual, obj_s)
-            edge_energy = self._masked_mean(spatial_residual, edge_s)
-            bg_energy = self._masked_mean(spatial_residual, bg_s)
-            l_spatial = F.relu(self.obj_bg_margin - obj_energy + bg_energy)
-            l_spatial = l_spatial + 0.75 * F.relu(0.5 * self.obj_bg_margin - edge_energy + bg_energy)
-            loss = loss + 0.5 * self.w_hf * l_spatial
-        return loss
+        obj_before = band_mean(raw, obj, high)
+        obj_after = band_mean(enhanced, obj, high)
+        bg_after = band_mean(enhanced, bg, high)
+        hf = F.relu(obj_before + self.hf_margin - obj_after)
+        hf = hf + F.relu(self.obj_bg_margin - obj_after + bg_after)
+        lf = F.relu(band_mean(enhanced, bg, low) - band_mean(raw, bg, low) + self.lf_margin)
+        edge = resize_prior(block["edge_mask"], block["phase_raw"].shape[-2:], mode="bilinear")
+        phase = wrapped_phase_l1(block["phase_enhanced"] * edge, block["phase_raw"] * edge)
+        return self.w_hf * hf + self.w_lf * lf + self.w_phase * phase
 
     def _task_loss(self, block):
         if self.lambda_task <= 0:
             return torch.zeros((), device=self.device)
-
-        obj = self._compress_map(block["obj_mask"], mode="max")
-        edge = self._compress_map(block.get("edge_mask"), mode="max")
-        bg = self._compress_map(block["bg_mask"], mode="avg")
-        prior_logits = self._compress_map(block.get("prior_logits"), mode="mix")
-        gate_raw = self._compress_map(block.get("gate_raw"), mode="mix")
-        gate_map = self._compress_map(block.get("gate_map"), mode="mix")
-        delta_raw = self._compress_map(block.get("delta_raw"), mode="mix")
-        delta_map = self._compress_map(block.get("delta_map"), mode="mix")
-        patch_gate_map = self._compress_map(block.get("patch_gate_map"), mode="mix")
-        patch_delta_raw = self._compress_map(block.get("patch_delta_raw"), mode="mix")
-        patch_obj = self._compress_map(block.get("patch_obj_mask"), mode="max")
-        patch_edge = self._compress_map(block.get("patch_edge_mask"), mode="max")
-        patch_bg = self._compress_map(block.get("patch_bg_mask"), mode="avg")
-
-        loss = torch.zeros(1, device=self.device, dtype=obj.dtype).squeeze(0)
-        if prior_logits is not None:
-            obj_target = resize_prior(obj, prior_logits.shape[-2:], mode="bilinear", preserve_small=True).to(
-                dtype=prior_logits.dtype
-            )
-            pos = obj_target.sum()
-            neg = obj_target.numel() - pos
-            pos_weight = (neg / pos.clamp_min(1.0)).clamp(1.0, 20.0).to(device=prior_logits.device, dtype=prior_logits.dtype)
-            prior_bce = F.binary_cross_entropy_with_logits(prior_logits, obj_target, pos_weight=pos_weight)
-            prior_prob = prior_logits.sigmoid()
-            intersection = (prior_prob * obj_target).sum()
-            dice = 1.0 - (2.0 * intersection + 1.0) / (prior_prob.sum() + obj_target.sum() + 1.0)
-            pred_edge = make_edge_mask(prior_prob, kernel_size=3).to(dtype=prior_prob.dtype)
-            edge_target = resize_prior(edge, prior_logits.shape[-2:], mode="bilinear", preserve_small=True).to(
-                dtype=prior_prob.dtype
-            )
-            edge_loss = F.l1_loss(pred_edge, edge_target)
-            contrast_loss = self._map_guidance_loss(prior_prob, obj, edge, bg, target=obj_target)
-            loss = loss + self.w_prior * (prior_bce + dice + 0.5 * edge_loss + 0.5 * contrast_loss)
-
-        if gate_raw is not None:
-            loss = loss + 0.25 * self.w_gate * self._map_guidance_loss(gate_raw, obj, edge, bg)
-        if gate_map is not None:
-            loss = loss + 0.75 * self.w_gate * self._map_guidance_loss(gate_map, obj, edge, bg)
-        if delta_raw is not None:
-            loss = loss + 1.25 * self.w_gate * self._map_guidance_loss(delta_raw, obj, edge, bg)
-        elif delta_map is not None:
-            loss = loss + 0.75 * self.w_gate * self._map_guidance_loss(delta_map, obj, edge, bg)
-
-        if patch_gate_map is not None and patch_obj is not None and patch_edge is not None and patch_bg is not None:
-            loss = loss + 0.30 * self.w_gate * self._map_guidance_loss(patch_gate_map, patch_obj, patch_edge, patch_bg)
-        if patch_delta_raw is not None and patch_obj is not None and patch_edge is not None and patch_bg is not None:
-            loss = loss + 0.45 * self.w_gate * self._map_guidance_loss(patch_delta_raw, patch_obj, patch_edge, patch_bg)
-        return loss
+        masks = tuple(block[name + "_mask"] for name in ("obj", "edge", "bg"))
+        patches = tuple(block["patch_" + name + "_mask"] for name in ("obj", "edge", "bg"))
+        align = self._map_guidance_loss
+        return (
+            self.w_prior * align(block["prior_logits"].sigmoid(), masks)
+            + self.w_gate * align(block["gate_map"], masks)
+            + align(block["delta_map"], masks)
+            + 0.30 * align(block["patch_gate_map"], patches)
+            + 0.45 * align(block["patch_delta_map"], patches)
+        )
 
     def _semantic_loss(self, block):
         """Enforce box-inside semantic compactness and object/background separability."""
@@ -795,7 +692,6 @@ class FANDetectionLoss(v8DetectionLoss):
         base_total, base_items = super().__call__(det_preds, batch)
         batch_size = batch["img"].shape[0]
         self.aux_steps += 1
-        aux_scale = min(self.aux_steps / self.aux_warmup_steps, 1.0)
         sem_scale = min(max((self.aux_steps - self.aux_warmup_steps) / self.aux_warmup_steps, 0.0), 1.0)
 
         blocks = fan_aux.get("blocks", [])
@@ -813,8 +709,8 @@ class FANDetectionLoss(v8DetectionLoss):
         if block_count:
             raw_items[0] = raw_items[0] / block_count
             raw_items[1] = raw_items[1] / block_count
-            opt_items[0] = aux_scale * self.lambda_freq * raw_items[0]
-            opt_items[1] = aux_scale * self.lambda_task * raw_items[1]
+            opt_items[0] = self.lambda_freq * raw_items[0]
+            opt_items[1] = self.lambda_task * raw_items[1]
         if sem_blocks:
             raw_items[2] = raw_items[2] / len(sem_blocks)
             opt_items[2] = sem_scale * self.lambda_sem * raw_items[2]
